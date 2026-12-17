@@ -103,7 +103,11 @@ class BehaviorVideoJobSettings(BasicJobSettings):
     )
     file_filter: str | None = Field(
         default=None,
-        description="If set, filter file paths based on regex pattern.",
+        description=(
+            "If set, keep only files whose name, or the name of the folder "
+            "holding them, matches this regex pattern (re.search). Higher "
+            "level folders are not searched."
+        ),
     )
 
     parallel_compression: bool | None = Field(

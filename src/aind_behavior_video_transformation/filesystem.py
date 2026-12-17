@@ -103,6 +103,45 @@ def create_symlinks(symlink_args: list[tuple[Path, Path]]) -> None:
         symlink(src_path, out_path)
 
 
+def matches_file_filter(
+    file_filter_pattern: str, file_name: str, folder_name: str | None = None
+) -> bool:
+    """
+    Whether a file passes the file filter.
+
+    The pattern is searched for with re.search, from the right: first in the
+    file's name, then in the name of the folder that holds it. Higher level
+    folders are never searched, so a date and time in a session folder
+    above the stream folder cannot select every file below it.
+
+    Matching the name first keeps the behavior from before folder names
+    were searched: a file that matched still matches, as do patterns
+    written for names, such as ``^video\\.mkv$``. Matching the folder
+    selects the file standard's streams, whose date and time are only in
+    the folder's name: ``{Camera}_{DateTime}/video.mkv``.
+
+    Parameters
+    ----------
+    file_filter_pattern : str
+        The regex pattern.
+    file_name : str
+        The file's name.
+    folder_name : str | None
+        The name of the folder holding the file, or None for a file directly
+        in the input directory, whose own name is not searched.
+
+    Returns
+    -------
+    bool
+        True if the pattern matches the file name or its folder name.
+    """
+    if re.search(file_filter_pattern, file_name):
+        return True
+    return folder_name is not None and bool(
+        re.search(file_filter_pattern, folder_name)
+    )
+
+
 def transform_directory(
     input_dir: Path,
     output_dir: Path,
@@ -136,7 +175,8 @@ def transform_directory(
         Keys are Paths and values are argument sets. Default is an empty
         dictionary.
     file_filter_pattern : str | None
-        If set, will filter file names based on this regex pattern.
+        If set, only files whose name, or the name of the folder holding
+        them, matches this regex pattern are kept (see matches_file_filter).
         Default is None.
 
     Returns
@@ -156,10 +196,12 @@ def transform_directory(
             out_path = dst_dir / dir_name
             out_path.mkdir(parents=True, exist_ok=True)
 
+        # The input directory's own name is not searched by the file filter
+        folder_name = root_path.name if in_relpath != "." else None
         for file_name in files:
             file_path = Path(root) / file_name
-            if file_filter_pattern and not re.search(
-                file_filter_pattern, file_name
+            if file_filter_pattern and not matches_file_filter(
+                file_filter_pattern, file_name, folder_name
             ):
                 continue
             if likely_video_file(file_path):
