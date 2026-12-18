@@ -1,5 +1,6 @@
 """Tests methods in filesystem module."""
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ from unittest.mock import MagicMock, call, patch
 
 from aind_behavior_video_transformation.filesystem import (
     create_symlinks,
+    matches_file_filter,
     transform_directory,
 )
 
@@ -184,6 +186,170 @@ class TestModule(unittest.TestCase):
         self.assertEqual(expected_symlink_args, actual_symlink_args)
         mock_symlink.assert_not_called()
         mock_mkdir.assert_has_calls([call(parents=True, exist_ok=True)])
+
+    @staticmethod
+    def _make_files(root: Path, relative_paths: list[str]):
+        """Create empty files under root."""
+        for relative_path in relative_paths:
+            path = root / relative_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+    @staticmethod
+    def _selected(input_dir: Path, convert_video_args, symlink_args):
+        """Paths, relative to input_dir, of the files a filter kept."""
+        sources = [args[0] for args in convert_video_args] + [
+            args[0] for args in symlink_args
+        ]
+        return sorted(p.relative_to(input_dir).as_posix() for p in sources)
+
+    def test_transform_directory_with_file_filter_on_folders(self):
+        """Tests file_filter selects files by their folder name, as in the
+        file standard's {Camera}_{DateTime}/video.mkv streams, and that the
+        date and time of a session folder above input_dir is ignored."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            # The session folder above input_dir matches the filter too
+            in_dir = Path(temp_dir) / "2025-05-13T20-00-00" / "behavior-videos"
+            out_dir = Path(temp_dir) / "output_directory"
+            streams = [
+                "TopCamera_2025-05-13T19-00-00",
+                "TopCamera_2025-05-13T20-00-00",
+                "PortCamera_2025-05-13T20-00-00",
+            ]
+            self._make_files(
+                in_dir,
+                [f"{s}/video.mkv" for s in streams]
+                + [f"{s}/metadata.csv" for s in streams],
+            )
+
+            convert_video_args, symlink_args = transform_directory(
+                in_dir,
+                out_dir,
+                self.example_ffmpeg_args,
+                dict(),
+                "2025-05-13T20-00-00",
+            )
+
+        selected = [
+            "PortCamera_2025-05-13T20-00-00",
+            "TopCamera_2025-05-13T20-00-00",
+        ]
+        self.assertEqual(
+            [
+                (
+                    in_dir / stream / "video.mkv",
+                    out_dir / stream,
+                    self.example_ffmpeg_args,
+                )
+                for stream in selected
+            ],
+            sorted(convert_video_args),
+        )
+        self.assertEqual(
+            [
+                (
+                    in_dir / stream / "metadata.csv",
+                    out_dir / stream / "metadata.csv",
+                )
+                for stream in selected
+            ],
+            sorted(symlink_args),
+        )
+
+    def test_file_filter_ignores_higher_level_folders(self):
+        """Tests only the folder holding a file is searched: a date and time
+        in a higher level folder inside input_dir, or in input_dir's own
+        name, does not select the files below it."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            in_dir = Path(temp_dir) / "TopCamera_2025-05-13T20-00-00"
+            self._make_files(
+                in_dir,
+                [
+                    "video.mkv",
+                    "2025-05-13T20-00-00/TopCamera_2025-05-13T19-00-00/"
+                    "video.mkv",
+                    "2025-05-13T20-00-00/TopCamera_2025-05-13T20-00-00/"
+                    "video.mkv",
+                ],
+            )
+            selected = self._selected(
+                in_dir,
+                *transform_directory(
+                    in_dir,
+                    Path(temp_dir) / "out",
+                    self.example_ffmpeg_args,
+                    dict(),
+                    "2025-05-13T20-00-00",
+                ),
+            )
+        self.assertEqual(
+            ["2025-05-13T20-00-00/TopCamera_2025-05-13T20-00-00/" "video.mkv"],
+            selected,
+        )
+
+    def test_file_filter_backwards_compatible(self):
+        """Tests file_filter keeps the same files as before folder names
+        were searched, for the legacy {Camera}/{Camera}_{DateTime}.mp4
+        layout and for patterns written for file names."""
+        files = [
+            "TopCamera/TopCamera_2025-05-13T19-00-00.csv",
+            "TopCamera/TopCamera_2025-05-13T19-00-00.mp4",
+            "TopCamera/TopCamera_2025-05-13T20-00-00.csv",
+            "TopCamera/TopCamera_2025-05-13T20-00-00.mp4",
+            "FaceCamera/metadata.csv",
+            "FaceCamera/video.mp4",
+            "notes.txt",
+        ]
+        patterns = [
+            "2025-05-13T20-00-00",
+            ".*2025-05-13T20-00-00.*",
+            r"\.csv$",
+            r"^video\.mp4$",
+            "^TopCamera_.*T19",
+            "notes",
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            in_dir = Path(temp_dir) / "behavior-videos"
+            self._make_files(in_dir, files)
+            for pattern in patterns:
+                with self.subTest(pattern=pattern):
+                    # Before, only the file name was searched
+                    expected = sorted(
+                        f for f in files if re.search(pattern, Path(f).name)
+                    )
+                    selected = self._selected(
+                        in_dir,
+                        *transform_directory(
+                            in_dir,
+                            Path(temp_dir) / "out",
+                            self.example_ffmpeg_args,
+                            dict(),
+                            pattern,
+                        ),
+                    )
+                    self.assertEqual(expected, selected)
+
+    def test_matches_file_filter(self):
+        """Tests the pattern is searched for in the file name, then in the
+        name of the folder holding it."""
+        folder = "TopCamera_2025-05-13T20-00-00"
+        self.assertTrue(
+            matches_file_filter("2025-05-13T20-00-00", "video.mkv", folder)
+        )
+        self.assertTrue(
+            matches_file_filter(r"^video\.mkv$", "video.mkv", folder)
+        )
+        self.assertTrue(
+            matches_file_filter(
+                "2025-05-13T20-00-00", "TopCamera_2025-05-13T20-00-00.mp4"
+            )
+        )
+        self.assertFalse(
+            matches_file_filter("2025-05-13T19-00-00", "video.mkv", folder)
+        )
+        self.assertFalse(
+            matches_file_filter("2025-05-13T20-00-00", "video.mkv", None)
+        )
 
     def test_create_symlinks(self):
         """Tests create_symlinks makes the requested links."""
